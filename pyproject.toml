@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.13"
 dependencies = [
     "ddgs>=9.16.1",
+    "mlflow==3.18.0",
     "ollama>=0.6.3",
     "pysocks>=1.7.1",
     "trafilatura>=2.3.1",

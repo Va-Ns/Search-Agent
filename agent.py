@@ -1,5 +1,7 @@
+import time
 from datetime import date
 
+import mlflow
 import ollama
 import trafilatura
 from ddgs import DDGS
@@ -73,25 +75,16 @@ MODEL = "qwen3:8b"
 MAX_STEPS = 8 # With the search + reading of pages, we need more rounds
 CONTEXT_TOKENS = 16384 
 
+mlflow.set_tracking_uri("http://127.0.0.1:5000") # the MLflow server in Docker
+mlflow.set_experiment("search-agent") # all runs of the agent go into this experiment
+
+PROMPT_NAME = "search-agent-system-prompt"
+system_prompt = mlflow.genai.load_prompt(f"prompts:/{PROMPT_NAME}@production")
+print(f"System prompt: {PROMPT_NAME} v{system_prompt.version} (@production)")
+
 messages = [
                 {"role": "system",
-                    "content": f"Today's date is {date.today()}."
-                            "You are a helpful assistant running in a loop with two tools: "
-                            "web_search to find pages and read_page to read a page in full. "
-                            "For anything recent or factual you are unsure about, search first. "
-                            "Search results often contain some irrelevant entries: ignore those. "
-                            "If the snippets do not fully answer the question, use read_page on the "
-                            "one or two most relevant results. "
-                            "If results are poor, search again with a different, more specific query; "
-                            "never repeat the same query. "
-                            "Base your answer on what you found and end it with a 'Sources:' list of the URLs you used."
-                            "Your own knowledge is outdated: for any question about recent events, "
-                            "always search, including follow-up questions. "
-                            "If your searches fail or find nothing relevant, say so plainly; never claim "
-                            "that something has not happened based on your own knowledge. "
-                            "Only list sources that appeared in your tool results. "
-                            "News headlines can exaggerate: when they make big claims, read the article before reporting them."
-                }
+                 "content": system_prompt.format(today=date.today())}
             ]
 
 
@@ -109,58 +102,93 @@ while True:
                      "content": question}
                     )
 
-    for step in range(MAX_STEPS):
+    with mlflow.start_run(run_name=question[:40]):
 
-        response = ollama.chat(model = MODEL, 
-                               messages = messages, 
-                               tools = list(TOOLS.values()),
-                               options = {"num_ctx": CONTEXT_TOKENS}
+        mlflow.log_params({
+                            "model": MODEL,
+                            "num_ctx": CONTEXT_TOKENS,
+                            "max_steps": MAX_STEPS,
+                            "prompt_name": PROMPT_NAME,
+                            "prompt_version": system_prompt.version,
+                            "question": question
+                            })
 
-        )
+        start = time.perf_counter()
+        llm_calls = tool_calls = prompt_tokens = output_tokens = 0
+        gen_seconds = 0.0
 
-        messages.append(response.message) # Remember what the model said
+        for step in range(MAX_STEPS):
+    
+            response = ollama.chat(model = MODEL, 
+                                   messages = messages, 
+                                   tools = list(TOOLS.values()),
+                                   options = {"num_ctx": CONTEXT_TOKENS}
+    
+            )
 
-        if not response.message.tool_calls: # If the tool was not requested, then we have our final answer
+            llm_calls += 1
+            prompt_tokens += response.prompt_eval_count or 0 
+            output_tokens += response.eval_count or 0 
+            gen_seconds += (response.eval_duration or 0) / 1e9 # nanoseconds -> seconds
+    
+            messages.append(response.message) # Remember what the model said
+    
+            if not response.message.tool_calls: # If the tool was not requested, then we have our final answer
+    
+                break
+    
+            for call in response.message.tool_calls: # In the case where the model does call the tool
 
-            break
+                tool_calls += 1
+    
+                name, args = call.function.name, call.function.arguments
+    
+                print(f"  [step  {step+1}] {name}({args})")
+    
+                function = TOOLS.get(name)
+    
+                if function is None: 
+    
+                    result = f"Unknown tool: {name}. Available tools: {', '.join(TOOLS)}."
+    
+                else: 
+    
+                    result = function(**args)
+                    
+                # Trace: show what came back 
+    
+                if name == "web_search" and not result.startswith("Search failed"): 
+    
+                    for line in result.splitlines(): 
+    
+                        if line.startswith("["):
+    
+                            print("     " + line)
+    
+                else: 
+    
+                    print(f"     returned {len(result)} characters: {result[:80]!r}...")
+    
+                messages.append(
+                                {"role": "tool",
+                                 "content": result,
+                                 "tool_name": name}
+                               )
+        else: 
+    
+            print("  [stopped: reached MAX_STEPS]")
+            mlflow.set_tag("stopped", "max_steps")
+    
+        print("\nAgent:", response.message.content)
 
-        for call in response.message.tool_calls: # In the case where the model does call the tool
+        mlflow.log_metrics({
 
-            name, args = call.function.name, call.function.arguments
+                            "latency_s": time.perf_counter() - start,
+                            "llm_calls": llm_calls,
+                            "tool_calls": tool_calls,
+                            "prompt_tokens": prompt_tokens,
+                            "output_tokens": output_tokens,
+                            "gen_tokens_per_s": output_tokens / gen_seconds if gen_seconds else 0
 
-            print(f"  [step  {step+1}] {name}({args})")
-
-            function = TOOLS.get(name)
-
-            if function is None: 
-
-                result = f"Unknown tool: {name}. Available tools: {', '.join(TOOLS)}."
-
-            else: 
-
-                result = function(**args)
-                
-            # Trace: show what came back 
-
-            if name == "web_search" and not result.startswith("Search failed"): 
-
-                for line in result.splitlines(): 
-
-                    if line.startswith("["):
-
-                        print("     " + line)
-
-            else: 
-
-                print(f"     returned {len(result)} characters: {result[:80]!r}...")
-
-            messages.append(
-                            {"role": "tool",
-                             "content": result,
-                             "tool_name": name}
-                           )
-    else: 
-
-        print("  [stopped: reached MAX_STEPS]")
-
-    print("\nAgent:", response.message.content)
+                            })
+        mlflow.log_text(response.message.content, "answer.md")
