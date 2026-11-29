@@ -1,5 +1,8 @@
+import ipaddress
+import socket
 import time
 from datetime import date
+from urllib.parse import urlparse
 
 import mlflow
 import ollama
@@ -36,6 +39,28 @@ def web_search(query:str) -> str:
 
 MAX_PAGE_CHARS = 12000 # about 3k tokens, so two pages fit in the context
 
+def is_public_url(url: str)-> bool:
+
+    """True if url is http(s) and every address its host resolves to is public"""
+
+    parts = urlparse(url)
+
+    if parts.scheme not in ("http","https") or not parts.hostname: 
+
+        return False
+
+    try: 
+
+        infos = socket.getaddrinfo(parts.hostname, parts.port or None)
+
+    except (socket.gaierror, ValueError): # unknown host, or a bad port like :99999
+
+        return False
+
+    # info[4][0] is the IP; IPv6 link-local may carry a "%zone" suffix that ip_address() rejects
+    return bool(infos) and all(ipaddress.ip_address(info[4][0].split("%")[0]).is_global for info in infos)
+    
+
 def read_page(url: str) -> str: 
 
     """
@@ -48,6 +73,11 @@ def read_page(url: str) -> str:
             url: the full address of the page, copied from a search result.
 
     """
+
+    # shortcut: checks only the first URL; a redirect, or DNS changing between check and fetch (DNS rebinding), can still reach a private address. Upgrade: fetch without following redirects and check every hop.
+    if not is_public_url(url):
+
+        return f"Refused to open {url}: only public http(s) addresses are allowed."
 
     html = trafilatura.fetch_url(url)
 
