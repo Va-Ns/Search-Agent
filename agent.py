@@ -74,121 +74,160 @@ TOOLS = {"web_search": web_search, "read_page": read_page} # Every entry of dict
 MODEL = "qwen3:8b"
 MAX_STEPS = 8 # With the search + reading of pages, we need more rounds
 CONTEXT_TOKENS = 16384 
+THINK = True 
 
 mlflow.set_tracking_uri("http://127.0.0.1:5000") # the MLflow server in Docker
-mlflow.set_experiment("search-agent") # all runs of the agent go into this experiment
-
 PROMPT_NAME = "search-agent-system-prompt"
-system_prompt = mlflow.genai.load_prompt(f"prompts:/{PROMPT_NAME}@production")
-print(f"System prompt: {PROMPT_NAME} v{system_prompt.version} (@production)")
 
-messages = [
-                {"role": "system",
-                 "content": system_prompt.format(today=date.today())}
-            ]
+def new_conversation(prompt) -> list: 
+
+    """Start a message history with teh system prompt (a prompt loaded from the registry)"""
+
+    return [{
+                "role": "system",
+                "content": prompt.format(today=date.today())
+            }]
 
 
-# ---------- 3. The agent loop ----------
-while True:
+# ---------- 3. The agent ----------
 
-    question = input("\nYou: ")
+def ask(question: str, messages: list, think: bool = THINK) -> dict: 
 
-    if question.lower() in ("quit", "exit"):
+    """Answer one question with the tool loop. Appends to messages; returns the answer and the measurements"""
 
-        break
+    messages.append({
+                        "role": "user",
+                        "content": question
+                    })
 
-    messages.append(
-                    {"role": "user",
-                     "content": question}
-                    )
+    start = time.perf_counter()
+    stats = {
+                "llm_calls": 0,
+                "tool_calls": 0,
+                "prompt_tokens": 0,
+                "output_tokens": 0,
+                "load_s": 0.0
+            }
+    gen_seconds = 0.0
+    queries, tool_results = [], [] # kept for the graders in eval.py
+    stopped = False
 
-    with mlflow.start_run(run_name=question[:40]):
+    for step in range(MAX_STEPS): 
 
-        mlflow.log_params({
-                            "model": MODEL,
-                            "num_ctx": CONTEXT_TOKENS,
-                            "max_steps": MAX_STEPS,
-                            "prompt_name": PROMPT_NAME,
-                            "prompt_version": system_prompt.version,
-                            "question": question
-                            })
+        response = ollama.chat(
+                                model = MODEL,
+                                messages = messages,
+                                tools = list(TOOLS.values()),
+                                options = {"num_ctx": CONTEXT_TOKENS},
+                                think = think
+                              )
 
-        start = time.perf_counter()
-        llm_calls = tool_calls = prompt_tokens = output_tokens = 0
-        gen_seconds = 0.0
+        stats["llm_calls"] += 1
+        stats["prompt_tokens"] += response.prompt_eval_count or 0
+        stats["output_tokens"] += response.eval_count or 0
+        stats["load_s"] += (response.load_duration or 0) / 1e9 # time spent loading the model
+        gen_seconds += (response.eval_duration or 0) / 1e9 # nanoseconds -> seconds
+        
+        messages.append(response.message) # Remember what the model said
 
-        for step in range(MAX_STEPS):
-    
-            response = ollama.chat(model = MODEL, 
-                                   messages = messages, 
-                                   tools = list(TOOLS.values()),
-                                   options = {"num_ctx": CONTEXT_TOKENS}
-    
-            )
+        if not response.message.tool_calls: # If the tool was not requested, then we have our final answer
+        
+            break
 
-            llm_calls += 1
-            prompt_tokens += response.prompt_eval_count or 0 
-            output_tokens += response.eval_count or 0 
-            gen_seconds += (response.eval_duration or 0) / 1e9 # nanoseconds -> seconds
-    
-            messages.append(response.message) # Remember what the model said
-    
-            if not response.message.tool_calls: # If the tool was not requested, then we have our final answer
-    
-                break
-    
-            for call in response.message.tool_calls: # In the case where the model does call the tool
+        for call in response.message.tool_calls: # In the case where the model does call the tool
 
-                tool_calls += 1
-    
-                name, args = call.function.name, call.function.arguments
-    
-                print(f"  [step  {step+1}] {name}({args})")
-    
-                function = TOOLS.get(name)
-    
-                if function is None: 
-    
-                    result = f"Unknown tool: {name}. Available tools: {', '.join(TOOLS)}."
-    
-                else: 
-    
-                    result = function(**args)
-                    
-                # Trace: show what came back 
-    
-                if name == "web_search" and not result.startswith("Search failed"): 
-    
-                    for line in result.splitlines(): 
-    
-                        if line.startswith("["):
-    
-                            print("     " + line)
-    
-                else: 
-    
-                    print(f"     returned {len(result)} characters: {result[:80]!r}...")
-    
-                messages.append(
-                                {"role": "tool",
-                                 "content": result,
-                                 "tool_name": name}
-                               )
-        else: 
-    
-            print("  [stopped: reached MAX_STEPS]")
-            mlflow.set_tag("stopped", "max_steps")
-    
-        print("\nAgent:", response.message.content)
+            stats["tool_calls"] += 1
 
-        mlflow.log_metrics({
+            name, args = call.function.name, call.function.arguments
 
-                            "latency_s": time.perf_counter() - start,
-                            "llm_calls": llm_calls,
-                            "tool_calls": tool_calls,
-                            "prompt_tokens": prompt_tokens,
-                            "output_tokens": output_tokens,
-                            "gen_tokens_per_s": output_tokens / gen_seconds if gen_seconds else 0
+            print(f"  [step  {step+1}] {name}({args})")
 
-                            })
-        mlflow.log_text(response.message.content, "answer.md")
+            if name == "web_search": 
+
+                queries.append(args.get("query", ""))
+
+            function = TOOLS.get(name)
+
+            if function is None: 
+
+                result = f"Unknown tool: {name}. Available tools: {', '.join(TOOLS)}."
+
+            else: 
+
+                result = function(**args)
+
+            tool_results.append(result)
+
+            # Trace: show what came back
+
+            if name == "web_search" and not result.startswith("Search failed"):
+            
+                for line in result.splitlines():
+
+                    if line.startswith("["):
+
+                        print("     " + line)
+
+            else:
+
+                print(f"     returned {len(result)} characters: {result[:80]!r}...")
+
+            messages.append(
+                            {"role": "tool",
+                                "content": result,
+                                "tool_name": name}
+                            )
+
+    else:
+        
+        print("  [stopped: reached MAX_STEPS]")
+        stopped = True
+        
+    stats["latency_s"] = time.perf_counter() - start
+    stats["gen_tokens_per_s"] = stats["output_tokens"] / gen_seconds if gen_seconds else 0
+
+    return {"answer": response.message.content,
+            "queries": queries,
+            "tool_text": "\n\n".join(tool_results),
+            "stopped": stopped,
+            **stats}
+
+
+# ---------- 4. Interactive mode (only when run directly, not when imported) ----------
+if __name__ == "__main__":
+
+    mlflow.set_experiment("search-agent") # all interactive runs go into this experiment
+    system_prompt = mlflow.genai.load_prompt(f"prompts:/{PROMPT_NAME}@production")
+    print(f"System prompt: {PROMPT_NAME} v{system_prompt.version} (@production)")
+    
+    messages = new_conversation(system_prompt)
+    
+    while True:
+    
+        question = input("\nYou: ")
+    
+        if question.lower() in ("quit", "exit"):
+    
+            break
+    
+        with mlflow.start_run(run_name=question[:40]): # one run per question
+    
+            mlflow.log_params({"model": MODEL,
+                                "num_ctx": CONTEXT_TOKENS,
+                                "max_steps": MAX_STEPS,
+                                "think": THINK,
+                                "prompt_name": PROMPT_NAME,
+                                "prompt_version": system_prompt.version,
+                                "question": question})
+    
+            result = ask(question, messages)
+    
+            print("\nAgent:", result["answer"])
+    
+            if result["stopped"]:
+    
+                mlflow.set_tag("stopped", "max_steps") # mark runs that hit the cap
+    
+            mlflow.log_metrics({k: result[k] for k in ("latency_s", "llm_calls", "tool_calls", "prompt_tokens",
+                                                        "output_tokens", "gen_tokens_per_s", "load_s")})
+            mlflow.log_text(result["answer"], "answer.md")
