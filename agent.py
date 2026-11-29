@@ -23,12 +23,19 @@ def web_search(query:str) -> str:
 
     try:
 
-
         results = DDGS(timeout=15).text(query, max_results=5)
 
-    except Exception as e:
+    except Exception:
 
-        return f"Search failed: {e}" # Tell the model what went wrong instead of just crashing
+        print("     (no results, retrying)")
+
+        try: # ddgs asks its search engines in random order, so a second call often reaches ones that answer
+    
+            results = DDGS(timeout=15).text(query, max_results=5)
+    
+        except Exception as e:
+    
+            return f"Search failed: {e} (try a shorter query of 2-5 keywords)" # the hint sits right where the model reads next
 
     return "\n\n".join(
         
@@ -162,7 +169,18 @@ def ask(question: str, messages: list, think: bool = THINK) -> dict:
 
         if not response.message.tool_calls: # If the tool was not requested, then we have our final answer
         
-            break
+            if step == 0: # answered without any search in this turn: send it back once
+    
+                messages.pop() # drop the unsearched answer, so it can't anchor the retry
+                messages.append({
+                                    "role": "user", 
+                                    "content": "Search the web before answering."
+                                })
+                print("  [nudge: answered without searching, sent back]")
+                continue
+               
+            break 
+                
 
         for call in response.message.tool_calls: # In the case where the model does call the tool
 
