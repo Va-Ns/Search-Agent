@@ -54,6 +54,8 @@ There was no fixed scoring rubric. Each run was judged as **fail**, **partial** 
 | R6 | v4 | (same) | T2b | No search at all; repeated its earlier answer; made up a "Kumar et al. 2018" retraction | **fail** |
 | R7 | v4 | (same) | T2c | No search at all; same answer again | **fail** |
 | R8 | v5: grounding rules | 4 anti-memory rules | T2c | Found the November 2026 claimed proof; correct dates; real sources; uncertainty stated | **pass** (one partial: it blurred which outlet covered which result) |
+| R9 | v5, `think=False` | automated eval (below) | T1-T2c | 4x faster, but answered T1 and T2c from memory, with invented sources; T2c wrongly said the hypothesis "remains unproven" | **fail** on T1, T2c |
+| R10 | v5, `think=True` | automated eval (below) | T1-T2c | Searched and cited real sources everywhere; the T2b follow-up reused first-turn results instead of searching again | **pass**, except T2b (strict grading) |
 
 ### What each failure taught
 
@@ -88,15 +90,53 @@ What this shows:
 - **Code and prompt changes are mixed.** R1 and R4 failed because of code bugs, not the prompt.
 - **A small dataset.** The course notes that real eval sets have tens to thousands of records.
 
-## Next step: an automated eval pipeline
+## Automated evaluation with MLflow (from 2026-11-29)
 
-Following the course's structure (`run_prompt` -> `run_test_case` -> `run_eval`), several of the checks above can be graded by code:
+The course's structure (`run_prompt` -> `run_test_case` -> `run_eval`) is now code: `eval.py`, logged to a self-hosted MLflow server (see `CLAUDE.md`).
 
-| Check | Grader | How |
+| Course | Here |
+|---|---|
+| dataset | `TEST_CASES` in `eval.py`: T1, T2a, T2b (two turns, the follow-up is graded) and T2c |
+| `run_prompt` | `agent.ask()`, the same function the interactive agent uses |
+| `run_test_case` | `predict_fn()`: one fresh conversation per test case, traced with `@mlflow.trace` |
+| `run_eval` | `mlflow.genai.evaluate()`, one test case at a time; one MLflow run per configuration in experiment `search-agent-eval` |
+
+The system prompt is loaded from the MLflow Prompt Registry by fixed version (`--prompt-version`), so every evaluation states exactly which prompt it measured. Registry version 1 is v5 above.
+
+### Code graders
+
+| Grader | Passes when |
+|---|---|
+| `answered` | the final answer is non-empty |
+| `searched_when_needed` | a recent-events question triggered a `web_search` in the graded turn (strict: a follow-up must search again, as the prompt demands) |
+| `no_repeated_queries` | no search query was sent twice |
+| `sources_real` | there is a `Sources:` list and every URL in it appeared in a tool result (URL-decoded on both sides) |
+
+`latency_s`, `output_tokens` and `tool_calls` are logged in the same report, so quality and efficiency are compared together. Whether an answer is **factually correct** is still the human grader's job.
+
+### R9 vs R10: does qwen3's thinking matter?
+
+One run per test case, prompt v1 (= v5), `qwen3:8b`, 16k context, RTX 3060 Laptop (6 GB).
+
+| Metric | `think=False` (R9) | `think=True` (R10) |
 |---|---|---|
-| Answer printed | code | final message non-empty |
-| Searched, no repeated queries | code | at least one `web_search` call for recent-event questions; no duplicate queries |
-| Sources real | code | every URL under `Sources:` appears in some tool result |
-| Grounded and correct | model + human | a grader model returns strengths, weaknesses, reasoning and a score, as in the course; a human spot-checks claims against primary sources |
+| `answered` | 1.00 | 1.00 |
+| `searched_when_needed` | 0.75 | 0.75 |
+| `sources_real` | **0.50** | **1.00** (logged as 0.75, see below) |
+| `latency_s` (mean) | **35.5 s** | 133.2 s |
+| `output_tokens` (mean) | **284** | 1,034 |
 
-Running each question several times per prompt version would turn this record into a regression test for future prompt changes.
+- **Without thinking, the grounding rules stop working.** On T2c the model skipped the search and answered from its training data that the hypothesis "remains unproven", citing MathWorld and the Clay Institute, which it never opened. This is the R5/R7 failure the v5 rules had fixed. On T1 it also skipped the search and cited a URL that appeared nowhere.
+- **Equal scores, unequal failures.** Both configurations score 0.75 on `searched_when_needed`, but `think=False` failed by answering wrongly from memory, while `think=True` failed by answering a follow-up from real first-turn results without searching again. One average hides that difference; reading the traces shows it.
+- **Part of the speed is skipped work.** The fastest `think=False` answers (11 s and 19 s) were exactly the ones that searched nothing.
+- **Verdict:** `think=True` stays the default for a research agent; `think=False` is about 4x faster but unreliable.
+
+### The grader was wrong once
+
+R10's T2c was first graded `sources_real = fail`. The cited `https://en.wikipedia.org/wiki/Alpöge%27s_proof_...` and the search result `https://en.wikipedia.org/wiki/Alpöge's_proof_...` are the same page; the model had URL-encoded the apostrophe. The grader now URL-decodes both sides. Re-grading the stored answers gave R9 0.50 (the two invented source lists are still caught) and R10 1.00. Like the model grader in "When the agent beat its grader", a code grader needs checking too.
+
+### Next
+
+- `--repeats 3` per configuration, since one run per test case cannot separate small differences from noise (the same question with the same settings already varied by about 20% in output tokens).
+- Prompt v2: the current template is missing two spaces (`{{ today }}.You are`, `URLs you used.Your own`).
+- A prompt version that makes `think=False` search reliably, to see whether the speed can be kept without the failures.

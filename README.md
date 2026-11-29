@@ -2,7 +2,7 @@
 
 A minimal, local tool-calling agent. A small open-weight model running in [Ollama](https://ollama.com) decides when to search the web and when to read a page, and your Python code runs those tools. No cloud LLM and no API keys.
 
-It's a learning project. The goal was to understand every moving part of an agent, so the whole agent is one readable file (`agent.py`, about 170 lines) with no framework.
+It's a learning project. The goal was to understand every moving part of an agent, so the whole agent is one readable file (`agent.py`, about 230 lines) with no agent framework. MLflow is used only to version the prompt and to record runs and evaluations.
 
 ## What it does
 
@@ -48,14 +48,17 @@ flowchart LR
 - [Ollama](https://ollama.com), with a tool-calling model pulled: `ollama pull qwen3:8b` (or `qwen3:4b` for lower-end GPUs)
 - [uv](https://docs.astral.sh/uv/)
 - Python 3.13 (uv installs it if missing)
+- An [MLflow](https://mlflow.org) 3.18 tracking server at `http://127.0.0.1:5000`. The agent loads its system prompt from MLflow's Prompt Registry and logs every question as a run. The official Docker image `ghcr.io/mlflow/mlflow:v3.18.0` works; bind it to `127.0.0.1`, since the server has no login.
 
 ## Quickstart
 
 ```bash
 git clone https://github.com/Va-Ns/Search-Agent.git
 cd Search-Agent
-uv sync            # creates .venv and installs the exact locked versions
-uv run agent.py    # type 'quit' or 'exit' to leave
+uv sync                     # creates .venv and installs the exact locked versions
+uv run register_prompt.py   # once: stores the system prompt in MLflow (alias 'production')
+uv run agent.py             # type 'quit' or 'exit' to leave
+uv run eval.py --think      # automated evaluation, see docs/PROMPT_EVALUATION.md
 ```
 
 ## Configuration
@@ -68,6 +71,7 @@ These are constants at the top of `agent.py`:
 | `MAX_STEPS` | `8` | Maximum model calls per question (safety cap) |
 | `CONTEXT_TOKENS` | `16384` | Sent as `num_ctx`. Ollama's default was 4096 on the development machine, which is too small for a full page. |
 | `MAX_PAGE_CHARS` | `12000` | Page text cap (about 3k tokens), so two pages fit in the context |
+| `THINK` | `True` | Let qwen3 reason before answering. `False` was about 4x faster but answered from memory and invented sources (see the evaluation doc). |
 
 A larger context needs more memory. On a 6 GB laptop GPU, `qwen3:8b` ran with 30% of the work on the CPU at 4k context and 46% at 16k, so a larger context means slower answers.
 
