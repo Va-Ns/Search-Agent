@@ -10,7 +10,7 @@ mlflow.set_tracking_uri("http://127.0.0.1:5000") # Here's where the docker runs
 NAME = "search-agent-system-prompt"
 
 TEMPLATE = (
-    "Today's date is {{ today }}."
+    "Today's date is {{ today }}. "
     "You are a helpful assistant running in a loop with two tools: "
     "web_search to find pages and read_page to read a page in full. "
     "For anything recent or factual you are unsure about, search first. "
@@ -19,7 +19,7 @@ TEMPLATE = (
     "one or two most relevant results. "
     "If results are poor, search again with a different, more specific query; "
     "never repeat the same query. "
-    "Base your answer on what you found and end it with a 'Sources:' list of the URLs you used."
+    "Base your answer on what you found and end it with a 'Sources:' list of the URLs you used. "
     "Your own knowledge is outdated: for any question about recent events, "
     "always search, including follow-up questions. "
     "If your searches fail or find nothing relevant, say so plainly; never claim "
@@ -31,8 +31,8 @@ TEMPLATE = (
 prompt = mlflow.genai.register_prompt(
                                         name = NAME,
                                         template = TEMPLATE,
-                                        commit_message = "Baseline: the v5 grounding prompt, copied unchanged from agent.py",
-                                        tags = {"eval_log_version": "v5"},
+                                        commit_message = "v2: add the two missing spaces between sentences",
+                                        tags = {"eval_log_version": "v6"},
                                     )
 mlflow.genai.set_prompt_alias(NAME, alias = "production", version = prompt.version)
 

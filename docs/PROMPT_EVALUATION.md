@@ -56,6 +56,7 @@ There was no fixed scoring rubric. Each run was judged as **fail**, **partial** 
 | R8 | v5: grounding rules | 4 anti-memory rules | T2c | Found the November 2026 claimed proof; correct dates; real sources; uncertainty stated | **pass** (one partial: it blurred which outlet covered which result) |
 | R9 | v5, `think=False` | automated eval (below) | T1-T2c | 4x faster, but answered T1 and T2c from memory, with invented sources; T2c wrongly said the hypothesis "remains unproven" | **fail** on T1, T2c |
 | R10 | v5, `think=True` | automated eval (below) | T1-T2c | Searched and cited real sources everywhere; the T2b follow-up reused first-turn results instead of searching again | **pass**, except T2b (strict grading) |
+| R11 | v6: two missing spaces | `{{ today }}. You`, `used. Your` (registry v2) | T1-T2c | T2c skipped the search and answered from memory with invented sources, as in R9; T1's only search returned nothing and the model did not retry | **fail** on T1, T2c (likely noise, n=1) |
 
 ### What each failure taught
 
@@ -66,6 +67,7 @@ There was no fixed scoring rubric. Each run was judged as **fail**, **partial** 
 | R4 | Indentation regression; the model doesn't know today's date | Indentation; `Today's date is ...` in the prompt |
 | R5 | Failed searches hidden by the trace; the model fell back to its 2023 knowledge | Trace fix; "if searches fail, say so", "only list sources from tool results" |
 | R6, R7 | Its own earlier answer in the history | "Always search, including follow-up questions" |
+| R9, R11 | Skipping the search on "has X happened?" questions, with or without thinking; no retry after an empty result | Planned for v7 |
 
 ## When the agent beat its grader
 
@@ -101,7 +103,7 @@ The course's structure (`run_prompt` -> `run_test_case` -> `run_eval`) is now co
 | `run_test_case` | `predict_fn()`: one fresh conversation per test case, traced with `@mlflow.trace` |
 | `run_eval` | `mlflow.genai.evaluate()`, one test case at a time; one MLflow run per configuration in experiment `search-agent-eval` |
 
-The system prompt is loaded from the MLflow Prompt Registry by fixed version (`--prompt-version`), so every evaluation states exactly which prompt it measured. Registry version 1 is v5 above.
+The system prompt is loaded from the MLflow Prompt Registry by fixed version (`--prompt-version`), so every evaluation states exactly which prompt it measured. Registry version 1 is v5 above, version 2 is v6.
 
 ### Code graders
 
@@ -135,8 +137,25 @@ One run per test case, prompt v1 (= v5), `qwen3:8b`, 16k context, RTX 3060 Lapto
 
 R10's T2c was first graded `sources_real = fail`. The cited `https://en.wikipedia.org/wiki/Alpöge%27s_proof_...` and the search result `https://en.wikipedia.org/wiki/Alpöge's_proof_...` are the same page; the model had URL-encoded the apostrophe. The grader now URL-decodes both sides. Re-grading the stored answers gave R9 0.50 (the two invented source lists are still caught) and R10 1.00. Like the model grader in "When the agent beat its grader", a code grader needs checking too.
 
+### R11: v6 fixes two missing spaces
+
+Python joins adjacent string literals with nothing in between, so v5 showed the model `...{{ today }}.You are...` and `...URLs you used.Your own...`. v6 (registry version 2) adds the two spaces and changes nothing else. Same settings as R10: `think=True`, one run per test case.
+
+| Metric | R10 (v5) | R11 (v6) |
+|---|---|---|
+| `answered` | 1.00 | 1.00 |
+| `searched_when_needed` | 0.75 | 0.75 |
+| `no_repeated_queries` | 1.00 | 1.00 |
+| `sources_real` | 1.00 | **0.50** |
+| `latency_s` (mean) | 133.2 s | 153.4 s |
+| `output_tokens` (mean) | 1,034 | 1,192 |
+
+- **T2c skipped the search with thinking on.** It made no tool call, said there is "no credible evidence" of a recent proof, and cited MathWorld, the Clay Institute and a math.stackexchange URL it never opened. In the same run, T2a and T2b found the November 2026 claimed proof. R9 showed this failure with `think=False`; R11 shows that thinking makes it rarer but does not remove it.
+- **T1 failed because of the search tool.** ddgs returned `Search failed: No results found.` for `What is Qwen?`. The model said so, answered from its training data with that caveat, and wrote `Sources: []`, which `sources_real` fails. It did not try another query, although the prompt asks for one when results are poor.
+- **T2b passed this time:** the follow-up searched again, which R10's had not.
+- **Verdict:** no evidence that v6 is worse. With one run per case, a single change in the model's choice moves a score by 0.25, so a whitespace fix cannot be told apart from noise here. v6 stays `production` because its text is the correct one. Unlike this time, the next prompt version is evaluated before the alias moves.
+
 ### Next
 
+- Prompt v7: search before any claim that something has or has not happened, and retry with a different query after an empty result. Evaluate with `think=True` and `think=False`.
 - `--repeats 3` per configuration, since one run per test case cannot separate small differences from noise (the same question with the same settings already varied by about 20% in output tokens).
-- Prompt v2: the current template is missing two spaces (`{{ today }}.You are`, `URLs you used.Your own`).
-- A prompt version that makes `think=False` search reliably, to see whether the speed can be kept without the failures.
