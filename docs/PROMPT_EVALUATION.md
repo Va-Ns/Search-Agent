@@ -57,6 +57,11 @@ There was no fixed scoring rubric. Each run was judged as **fail**, **partial** 
 | R9 | v5, `think=False` | automated eval (below) | T1-T2c | 4x faster, but answered T1 and T2c from memory, with invented sources; T2c wrongly said the hypothesis "remains unproven" | **fail** on T1, T2c |
 | R10 | v5, `think=True` | automated eval (below) | T1-T2c | Searched and cited real sources everywhere; the T2b follow-up reused first-turn results instead of searching again | **pass**, except T2b (strict grading) |
 | R11 | v6: two missing spaces | `{{ today }}. You`, `used. Your` (registry v2) | T1-T2c | T2c skipped the search and answered from memory with invented sources, as in R9; T1's only search returned nothing and the model did not retry | **fail** on T1, T2c (likely noise, n=1) |
+| R12 | v7: search every factual question; retry rule (registry v3), `think=True` | 2 prompt sentences | T1-T2c | T2c searched and found the claimed proof; the T2b follow-up still did not search | **pass**, except T2b |
+| R13 | v7, `think=False` | (same) | T1-T2c | T1 and the T2b follow-up skipped the search; T2c ignored the retry rule after an empty result and answered wrongly from memory | **fail** on T1, T2b, T2c |
+| R14 | v7, `think=False` | `web_search`: one retry in code, then a hint in the error | T1-T2c | The hint worked: after two failures the model shortened its query and got results. T1 and T2b still skipped the search | **fail** on T1, T2b |
+| R15 | v7, `think=False` | loop: an answer without any search is sent back once | T1-T2c | All four searched, every source real | **pass** |
+| R16 | v7, `think=True` | (same code as R15) | T1-T2c | All four searched, every source real; the nudge was needed once even with thinking | **pass** |
 
 ### What each failure taught
 
@@ -67,7 +72,8 @@ There was no fixed scoring rubric. Each run was judged as **fail**, **partial** 
 | R4 | Indentation regression; the model doesn't know today's date | Indentation; `Today's date is ...` in the prompt |
 | R5 | Failed searches hidden by the trace; the model fell back to its 2023 knowledge | Trace fix; "if searches fail, say so", "only list sources from tool results" |
 | R6, R7 | Its own earlier answer in the history | "Always search, including follow-up questions" |
-| R9, R11 | Skipping the search on "has X happened?" questions, with or without thinking; no retry after an empty result | Planned for v7 |
+| R9, R11 | The rule "search what you are unsure about" lets a confident model skip the search; no retry after an empty result | v7: "search before answering any factual question, even if you think you already know the answer"; a retry sentence |
+| R13 | Without thinking, the model follows the latest text in its context, not a rule at the top of the system prompt | Code instead of prompt: retry and hint in `web_search` (R14), nudge in the loop (R15) |
 
 ## When the agent beat its grader
 
@@ -155,7 +161,28 @@ Python joins adjacent string literals with nothing in between, so v5 showed the 
 - **T2b passed this time:** the follow-up searched again, which R10's had not.
 - **Verdict:** no evidence that v6 is worse. With one run per case, a single change in the model's choice moves a score by 0.25, so a whitespace fix cannot be told apart from noise here. v6 stays `production` because its text is the correct one. Unlike this time, the next prompt version is evaluated before the alias moves.
 
+### R12-R16: from prompt rules to code
+
+**R12/R13, prompt v7 (registry version 3).** v5 said "For anything recent or factual you are unsure about, search first." That makes the model's own confidence the trigger, and on T2c the model is confident: its training data says the hypothesis is unproven. v7 replaces the sentence with "Search before answering any factual question, even if you think you already know the answer." and adds "If a search fails or returns no results, try again with a shorter or different query before answering." With thinking (R12), T2c now searched and found the claimed proof. Without thinking (R13), nothing improved: T2c got `Search failed: No results found.`, did not retry, and answered "no recent claims" from memory, which is wrong. A rule at the top of the system prompt is a few thousand tokens away from the moment the model decides; with thinking the model re-reads its rules, without it the model mostly reacts to the latest text.
+
+**R14, retry and hint in `web_search`.** ddgs sends each query to a few search engines picked in random order (`shuffle` in `ddgs/ddgs.py`) and raises `No results found.` when those return nothing. So the same query can fail and then work (`What is Qwen?` failed in R11 and worked in R12). `web_search` now retries once in code; if that fails too, it returns `Search failed: ... (try a shorter query of 2-5 keywords)`. The hint sits at the end of the context, where the model reads next, and it worked: after two failures on T2a, the model shortened its query and got results. The retry itself rescued 0 of 2 failures here and 3 of 4 in R15, so the backend is noisy and the retry's value is not measured yet.
+
+**R15/R16, the nudge.** The remaining failures (T1, the T2b follow-up) never called a tool, so no change to a tool could reach them. In `ask()`, if the model's first reply in a turn has no tool call, the reply is removed from the history and the model is sent back once with "Search the web before answering." Removing the reply matters: in R6/R7 the model's own earlier answer in the history made it skip the search. The cost is that greetings get searched too, and a nudged turn makes one extra model call.
+
+| Run | Setting | `searched_when_needed` | `sources_real` | `latency_s` (mean) | `output_tokens` (mean) |
+|---|---|---|---|---|---|
+| R9 | v5, `think=False` | 0.75 | 0.50 | 35.5 | 284 |
+| R13 | v7, `think=False` | 0.75 | 0.50 | 27.0 | 198 |
+| R14 | + retry and hint | 0.75 | 0.75 | 48.1 | 258 |
+| R15 | + nudge | **1.00** | **1.00** | 80.3 | 433 |
+| R12 | v7, `think=True` | 0.75 | 0.75 | 124.4 | 984 |
+| R16 | + retry, hint, nudge, `think=True` | **1.00** | **1.00** | 185.2 | 1,246 |
+
+- **Code made the agent reliable where the prompt could not.** Each code step moved the `think=False` scores; the prompt change alone (R13) did not.
+- **The nudge was needed with thinking too:** in R16, T2b's first turn answered without a search and was sent back.
+- **`think=False` now matches `think=True` on every grader and is about 2.3x faster** (80 s against 185 s). R9's speed came partly from skipped work; R15's includes the searches.
+- **Verdict:** v7 plus the code changes passes in both modes. Which mode becomes the default waits for `--repeats 3`, since every result here is one run per test case.
+
 ### Next
 
-- Prompt v7: search before any claim that something has or has not happened, and retry with a different query after an empty result. Evaluate with `think=True` and `think=False`.
-- `--repeats 3` per configuration, since one run per test case cannot separate small differences from noise (the same question with the same settings already varied by about 20% in output tokens).
+- `--repeats 3` for R15 and R16, then choose the `THINK` default, since one run per test case cannot separate small differences from noise (the same question with the same settings already varied by about 20% in output tokens).

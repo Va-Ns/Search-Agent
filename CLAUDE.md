@@ -9,7 +9,7 @@ A learning project: a local tool-calling agent with no framework. A small Ollama
 ## Layout
 
 - `agent.py`: the whole agent (tools, settings, system prompt, loop). This is the real entry point.
-- `register_prompt.py`: registers a new version of the system prompt (`search-agent-system-prompt`) in MLflow and points the `production` alias at it. `agent.py` loads `@production` at startup, so prompt changes go through this script, not through `agent.py`.
+- `register_prompt.py`: registers a new version of the system prompt (`search-agent-system-prompt`) in MLflow; it does not move the `production` alias. `agent.py` loads `@production` at startup, so prompt changes go through this script, not through `agent.py`, and are promoted with `mlflow.genai.set_prompt_alias` only after `eval.py` has tested them.
 - `eval.py`: automated evaluation (`uv run eval.py [--think] [--prompt-version N] [--repeats N]`). Imports `agent.ask()`, runs the test set through `mlflow.genai.evaluate()` with code graders, one MLflow run per configuration in experiment `search-agent-eval`. It must keep `MLFLOW_GENAI_EVAL_MAX_WORKERS=1` (default 10 runs test cases in parallel on the GPU) and `@mlflow.trace` on `predict_fn` (needed because `MLFLOW_GENAI_EVAL_SKIP_TRACE_VALIDATION` also skips MLflow's automatic tracing; without a trace, per-case grades are not saved).
 - `src/my_agent/__init__.py`: leftover `uv init` stub (`main()` prints hello). The `my-agent` script in `pyproject.toml` points here, not at the agent.
 - `docs/PROMPT_EVALUATION.md`: the prompt-evaluation log (test questions, grades, revisions, progress table). Update it when the system prompt changes.
